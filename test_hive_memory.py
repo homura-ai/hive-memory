@@ -298,6 +298,16 @@ class StoreTest(unittest.TestCase):
         self.run_ok("edit", "food", "moon pie")
         self.assertNotIn("moon", (self.root / "topics" / "food.md").read_text())
 
+    def test_edit_cannot_add_a_second_copy_of_an_existing_error(self):
+        self.run_ok("add", "food", "Fact one", "--kind", "topic", "--desc", "Food")
+        self.run_ok("add", "food", "Fact two")
+        p = self.root / "topics" / "food.md"
+        p.write_text(p.read_text().replace("Fact one", "See [[gone]]"))
+        subprocess.run(["git", "-C", str(self.root), "commit", "-qam", "seed broken"], env=self.env)
+        r = self.run_cmd("edit", "food", "Fact two", "--new", "Also [[gone]]")
+        self.assertIn("broken link", r.stderr)
+        self.assertIn("Fact two", p.read_text())
+
     def test_edit_rejects_blank_selector_and_blank_replacement(self):
         self.run_ok("add", "food", "Only fact", "--kind", "topic", "--desc", "Food")
         self.assertIn("empty", self.run_cmd("edit", "food", "   ").stderr)
@@ -321,7 +331,9 @@ class StoreTest(unittest.TestCase):
             call(5, "add", {"name": "food", "fact": "x", "kind": "bogus"}),
             {"jsonrpc": "2.0", "id": 6, "method": "initialize", "params": {"protocolVersion": "1999-01-01"}},
             {"jsonrpc": "2.0", "id": 7, "method": "ping"},
+            {"jsonrpc": "2.0", "id": 8, "method": "tools/list", "params": False},
         ])
+        self.assertEqual(out[8]["error"]["code"], -32602)
         self.assertTrue(out[1]["result"]["isError"])
         self.assertIn("must be a array", out[2]["result"]["content"][0]["text"])
         self.assertEqual(out[3]["result"]["content"][0]["text"], "topics/food.md:6: - Likes help desks")
