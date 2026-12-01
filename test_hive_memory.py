@@ -3,6 +3,7 @@
 Every test uses a throwaway store with made-up facts.
 """
 
+import json
 import os
 import subprocess
 import sys
@@ -236,6 +237,58 @@ class StoreTest(unittest.TestCase):
         self.assertIn("symlink", self.run_cmd("commit", "-m", "x", "topics/link.md").stderr)
         self.assertIn("symlink", self.run_cmd("add", "link", "z").stderr)
         self.assertNotIn("- z", outside.read_text())
+
+    def test_edit_replaces_and_removes_one_fact(self):
+        self.run_ok("add", "food", "Likes black coffee", "--kind", "topic", "--desc", "Food")
+        self.run_ok("add", "food", "Orders pizza on Fridays")
+        p = self.root / "topics" / "food.md"
+        self.run_ok("edit", "food", "black coffee", "--new", "No longer drinks coffee")
+        self.assertIn("- No longer drinks coffee", p.read_text())
+        self.assertNotIn("black coffee", p.read_text())
+        self.assertTrue(self.git_log()[0].startswith("food: edit"))
+        self.run_ok("edit", "food", "pizza")
+        self.assertNotIn("pizza", p.read_text())
+        r = self.run_cmd("edit", "food", "nothing like this")
+        self.assertIn("exactly one fact", r.stderr)
+        before = p.read_text()
+        r = self.run_cmd("edit", "food", "coffee", "--new", "See [[missing]]")
+        self.assertIn("broken link", r.stderr)
+        self.assertEqual(p.read_text(), before)
+        self.run_ok("forget", "tea")
+        self.assertIn("deleted item", self.run_cmd("edit", "food", "coffee", "--new", "Drinks tea").stderr)
+
+    def test_mcp_server(self):
+        msgs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "add", "arguments": {
+                "name": "pets", "fact": "Has a cat named Miso", "kind": "topic", "description": "Pets"}}},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "search", "arguments": {"terms": ["miso"]}}},
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "edit", "arguments": {
+                "name": "pets", "old": "Miso", "new": "Has two cats, Miso and Natto"}}},
+            {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "show", "arguments": {"names": ["pets"]}}},
+            {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "show", "arguments": {"names": ["nope"]}}},
+            {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "search", "arguments": {"terms": ["zzz"]}}},
+            {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "add", "arguments": {"name": "pets"}}},
+            {"jsonrpc": "2.0", "id": 10, "method": "bogus"},
+        ]
+        r = subprocess.run([sys.executable, str(TOOL), "mcp"], env=self.env, text=True, capture_output=True,
+                           input="".join(json.dumps(m) + "\n" for m in msgs), timeout=60)
+        out = {m["id"]: m for m in map(json.loads, r.stdout.splitlines())}
+        self.assertEqual(sorted(out), list(range(1, 11)))
+        self.assertEqual(out[1]["result"]["serverInfo"]["name"], "hive-memory")
+        names = {t["name"] for t in out[2]["result"]["tools"]}
+        self.assertEqual(names, {"index", "show", "search", "add", "edit", "forget", "check"})
+        self.assertFalse(out[3]["result"]["isError"], out[3])
+        self.assertIn("Miso", out[4]["result"]["content"][0]["text"])
+        self.assertFalse(out[5]["result"]["isError"], out[5])
+        self.assertIn("Miso and Natto", out[6]["result"]["content"][0]["text"])
+        self.assertTrue(out[7]["result"]["isError"])
+        self.assertEqual(out[8]["result"]["content"][0]["text"], "no matches")
+        self.assertTrue(out[9]["result"]["isError"])
+        self.assertEqual(out[10]["error"]["code"], -32601)
 
 
 if __name__ == "__main__":

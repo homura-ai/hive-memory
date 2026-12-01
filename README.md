@@ -1,6 +1,6 @@
 # hive-memory
 
-One memory about the user, shared by every coding agent on a machine (Claude Code, Codex, anything that can run a shell command), in the same shape as Claude web's memory: a profile, preferences, topic files and project ("area") files, linked with `[[name]]`.
+One memory about the user, shared by every coding agent on a machine (Claude Code, Codex, anything that speaks MCP or can run a shell command), in the same shape as Claude web's memory: a profile, preferences, topic files and project ("area") files, linked with `[[name]]`.
 
 This repo is the tool only. The memory itself lives in a separate private folder (`~/hive-memory` by default, mode 700) with its own local git history and no remote.
 
@@ -39,6 +39,7 @@ aliases: [cooking, restaurants]
 | `hive-memory show <name>…` | Print files by name or alias, plus which files link to them. |
 | `hive-memory search <terms>…` | Lines containing every term, case-insensitive. |
 | `hive-memory add <name> "<fact>"` | Append a fact and commit. Refuses near-duplicates and deleted items; `--kind topic\|area --desc "…"` creates a new file. |
+| `hive-memory edit <name> "<old text>" [--new "<fact>"]` | Replace the one fact containing the old text, or remove it when `--new` is omitted, and commit. |
 | `hive-memory commit -m "<why>" <files>…` | After editing (or deleting) memory files by hand: lint them and commit only those files. |
 | `hive-memory check` | Lint the whole store: frontmatter, names, broken links, deleted items (errors); likely duplicates (warnings). |
 | `hive-memory forget "<phrase>"` | Record a deletion in `DELETED.md` and list lines still matching it. |
@@ -46,9 +47,22 @@ aliases: [cooking, restaurants]
 
 `HIVE_MEMORY_DIR` overrides the store path.
 
+## MCP server
+
+`hive-memory mcp` serves the same operations over MCP (stdio): tools `index`, `show`, `search`, `add`, `edit`, `forget` and `check`. Each call runs the matching command, so locking, linting and commits behave exactly as in the CLI. `import`, `commit` and `init` stay CLI-only.
+
+```sh
+# Claude Code (all projects)
+claude mcp add --scope user hive-memory -- ~/.local/bin/hive-memory mcp
+# Codex
+codex mcp add hive-memory -- ~/.local/bin/hive-memory mcp
+```
+
+For Codex, add to the `[mcp_servers.hive-memory]` table in `~/.codex/config.toml`: `default_tools_approval_mode = "approve"` (non-interactive sessions otherwise cancel the calls), and `env_vars = ["T3CODE_THREAD_ID", "CODEX_THREAD_ID"]` so commits record the thread.
+
 ## Concurrency and history
 
-Writes (`add`, `commit`, `forget`) take an exclusive `flock` on `.git/hive-memory.lock`, so parallel agents queue instead of clobbering each other. `commit` stages and commits only the memory files it is given, and `add` refuses a file with uncommitted edits, so one agent never commits another's half-finished edit. Commit messages record the agent, thread and session ids found in the environment (`T3CODE_THREAD_ID`, `CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`, `AI_AGENT`).
+Writes (`add`, `edit`, `commit`, `forget`) take an exclusive `flock` on `.git/hive-memory.lock`, so parallel agents queue instead of clobbering each other. `commit` stages and commits only the memory files it is given, and `add` / `edit` refuse a file with uncommitted edits, so one agent never commits another's half-finished edit. Commit messages record the agent, thread and session ids found in the environment (`T3CODE_THREAD_ID`, `CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`, `AI_AGENT`).
 
 ## Install
 
