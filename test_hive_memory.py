@@ -42,7 +42,6 @@ class StoreTest(unittest.TestCase):
 
     def test_init_is_private(self):
         self.assertEqual(self.root.stat().st_mode & 0o777, 0o700)
-        self.assertTrue((self.root / "INDEX.md").exists())
 
     def test_add_creates_file_indexes_and_commits(self):
         self.run_ok("add", "gardening", "Grows tomatoes on a balcony", "--kind", "topic",
@@ -50,7 +49,7 @@ class StoreTest(unittest.TestCase):
         p = self.root / "topics" / "gardening.md"
         self.assertIn("- Grows tomatoes on a balcony", p.read_text())
         self.assertEqual(p.stat().st_mode & 0o077, 0)
-        self.assertIn("[[gardening]] — Gardening hobby", (self.root / "INDEX.md").read_text())
+        self.assertIn("[[gardening]] — Gardening hobby", self.run_ok("index"))
         self.assertTrue(self.git_log()[0].startswith("gardening: add"))
         self.assertIn("ok", self.run_ok("check"))
 
@@ -148,9 +147,74 @@ class StoreTest(unittest.TestCase):
             for p in exp.rglob("*.md"):
                 zf.write(p, "memory/" + str(p.relative_to(exp)))
             zf.writestr("../evil.md", "---\nname: evil\ndescription: x\n---\n- nope\n")
+            zf.writestr("memory/README.md", "---\nname: readme\ndescription: x\n---\n- not memory\n")
         out = self.run_ok("import", str(z))
         self.assertIn("NEW FILE topics/pets.md", out)
         self.assertNotIn("nope", out)
+        self.assertNotIn("not memory", out)
+
+    def test_add_refuses_file_with_uncommitted_edits(self):
+        self.run_ok("add", "music", "Plays piano", "--kind", "topic", "--desc", "Music")
+        p = self.root / "topics" / "music.md"
+        p.write_text(p.read_text() + "- half-finished edit by another agent\n")
+        r = self.run_cmd("add", "music", "Also plays violin")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("uncommitted edits", r.stderr)
+        self.assertIn("half-finished", p.read_text())
+        self.assertNotIn("violin", p.read_text())
+
+    def test_failed_add_restores_file_bytes(self):
+        self.run_ok("add", "music", "Plays piano", "--kind", "topic", "--desc", "Music")
+        p = self.root / "topics" / "music.md"
+        before = p.read_text()
+        r = self.run_cmd("add", "music", "See [[missing-file]]")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(p.read_text(), before)
+
+    def test_commit_of_deleted_file_checks_incoming_links(self):
+        self.run_ok("add", "music", "Plays piano", "--kind", "topic", "--desc", "Music")
+        self.run_ok("add", "profile", "Musical; see [[music]]")
+        (self.root / "topics" / "music.md").unlink()
+        r = self.run_cmd("commit", "-m", "drop music", "topics/music.md")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("broken link [[music]]", r.stderr)
+
+    def test_commit_rejects_directories_and_non_memory_paths(self):
+        for bad in ("topics", "README.md", "../x.md"):
+            r = self.run_cmd("commit", "-m", "x", bad)
+            self.assertNotEqual(r.returncode, 0, bad)
+
+    def test_malformed_frontmatter_rejected(self):
+        (self.root / "topics" / "bad.md").write_text(
+            '---\nname: bad\ndescription: "unterminated\nname: bad\n---\n\n- x\n')
+        r = self.run_cmd("commit", "-m", "bad", "topics/bad.md")
+        self.assertIn("malformed frontmatter", r.stderr)
+        self.assertIn("duplicate frontmatter key", r.stderr)
+
+    def test_forget_after_file_without_final_newline(self):
+        d = self.root / "DELETED.md"
+        d.write_text(d.read_text() + "- first thing")
+        self.run_ok("forget", "second thing")
+        r = self.run_cmd("add", "profile", "Has a second thing")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(self.run_cmd("forget", "  ").returncode, 1)
+
+    def test_import_reports_fact_that_extends_an_existing_one(self):
+        self.run_ok("add", "food", "Likes black coffee", "--kind", "topic", "--desc", "Food")
+        exp = Path(self.tmp.name) / "export"
+        (exp / "topics").mkdir(parents=True)
+        (exp / "topics" / "food.md").write_text(
+            "---\nname: food\ndescription: Food\n---\n\n- No longer likes black coffee\n- likes black coffee\n")
+        out = self.run_ok("import", str(exp))
+        self.assertIn("- No longer likes black coffee", out)
+        self.assertIn("closest", out)
+        self.assertNotIn("\n- likes black coffee", out)
+
+    def test_import_skipped_section_does_not_echo_deleted_facts(self):
+        self.run_ok("forget", "moon")
+        exp = self._export(Path(self.tmp.name) / "export")
+        out = self.run_ok("import", str(exp))
+        self.assertNotIn("Lives on the moon", out)
 
 
 if __name__ == "__main__":

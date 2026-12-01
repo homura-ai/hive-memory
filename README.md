@@ -13,7 +13,6 @@ This repo is the tool only. The memory itself lives in a separate private folder
   topics/<name>.md    interests and recurring subjects
   areas/<name>.md     projects and ongoing efforts
   DELETED.md          things the user deleted; check, add and import reject matches
-  INDEX.md            generated: one line per file (name, aliases, description)
 ```
 
 Each memory file:
@@ -35,21 +34,21 @@ aliases: [cooking, restaurants]
 
 | Command | What it does |
 |---|---|
-| `hive-memory init` | Create the store (mode 700, git repo, `DELETED.md`, `INDEX.md`). |
-| `hive-memory index` | Print the index: a cheap way for an agent to see what exists. |
+| `hive-memory init` | Create the store (mode 700, git repo, `DELETED.md`). |
+| `hive-memory index` | Print one line per file (name, aliases, description), built live from the frontmatter: a cheap way for an agent to see what exists. |
 | `hive-memory show <name>…` | Print files by name or alias, plus which files link to them. |
 | `hive-memory search <terms>…` | Lines containing every term, case-insensitive. |
 | `hive-memory add <name> "<fact>"` | Append a fact and commit. Refuses near-duplicates and deleted items; `--kind topic\|area --desc "…"` creates a new file. |
-| `hive-memory commit -m "<why>" <files>…` | After editing files by hand: lint them, regenerate the index, commit only those files. |
-| `hive-memory check` | Lint the whole store: frontmatter, names, broken links, deleted items, stale index (errors); likely duplicates (warnings). |
+| `hive-memory commit -m "<why>" <files>…` | After editing (or deleting) memory files by hand: lint them and commit only those files. |
+| `hive-memory check` | Lint the whole store: frontmatter, names, broken links, deleted items (errors); likely duplicates (warnings). |
 | `hive-memory forget "<phrase>"` | Record a deletion in `DELETED.md` and list lines still matching it. |
-| `hive-memory import <export>` | Compare a Claude web memory export (folder or .zip) with the store and print only facts it lacks, skipping deleted items. The zip is read in place, never extracted. |
+| `hive-memory import <export>` | Compare a Claude web memory export (folder or .zip) with the store and print only facts it lacks (with the closest existing fact when there is one), skipping deleted items without echoing them. The zip is read in place, never extracted. |
 
 `HIVE_MEMORY_DIR` overrides the store path.
 
 ## Concurrency and history
 
-Writes (`add`, `commit`, `forget`, `index --write`) take an exclusive `flock` on `.git/hive-memory.lock`, so parallel agents queue instead of clobbering each other. `commit` stages and commits only the files it is given (plus `INDEX.md`), so one agent never commits another's half-finished edit. Commit messages record the agent, thread and session ids found in the environment (`T3CODE_THREAD_ID`, `CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`, `AI_AGENT`).
+Writes (`add`, `commit`, `forget`) take an exclusive `flock` on `.git/hive-memory.lock`, so parallel agents queue instead of clobbering each other. `commit` stages and commits only the memory files it is given, and `add` refuses a file with uncommitted edits, so one agent never commits another's half-finished edit. Commit messages record the agent, thread and session ids found in the environment (`T3CODE_THREAD_ID`, `CODEX_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`, `AI_AGENT`).
 
 ## Install
 
