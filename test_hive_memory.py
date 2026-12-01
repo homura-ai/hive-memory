@@ -290,6 +290,47 @@ class StoreTest(unittest.TestCase):
         self.assertTrue(out[9]["result"]["isError"])
         self.assertEqual(out[10]["error"]["code"], -32601)
 
+    def test_edit_can_remove_one_of_several_deleted_facts(self):
+        self.run_ok("add", "food", "Ate moon cheese", "--kind", "topic", "--desc", "Food")
+        self.run_ok("add", "food", "Dreams of moon pie")
+        self.run_ok("forget", "moon")
+        self.run_ok("edit", "food", "moon cheese")
+        self.run_ok("edit", "food", "moon pie")
+        self.assertNotIn("moon", (self.root / "topics" / "food.md").read_text())
+
+    def test_edit_rejects_blank_selector_and_blank_replacement(self):
+        self.run_ok("add", "food", "Only fact", "--kind", "topic", "--desc", "Food")
+        self.assertIn("empty", self.run_cmd("edit", "food", "   ").stderr)
+        self.assertIn("empty", self.run_cmd("edit", "food", "Only", "--new", "  ").stderr)
+        self.assertIn("Only fact", (self.root / "topics" / "food.md").read_text())
+
+    def _mcp(self, msgs):
+        r = subprocess.run([sys.executable, str(TOOL), "mcp"], env=self.env, text=True, capture_output=True,
+                           input="".join(json.dumps(m) + "\n" for m in msgs), timeout=60)
+        return {m["id"]: m for m in map(json.loads, r.stdout.splitlines())}
+
+    def test_mcp_rejects_bad_arguments_and_survives(self):
+        self.run_ok("add", "food", "Likes help desks", "--kind", "topic", "--desc", "Food")
+        call = lambda i, name, args: {"jsonrpc": "2.0", "id": i, "method": "tools/call",
+                                      "params": {"name": name, "arguments": args}}
+        out = self._mcp([
+            call(1, "search", ["x"]),
+            call(2, "search", {"terms": "cat"}),
+            call(3, "search", {"terms": ["--help"]}),
+            call(4, "edit", {"name": "food", "old": "--help"}),
+            call(5, "add", {"name": "food", "fact": "x", "kind": "bogus"}),
+            {"jsonrpc": "2.0", "id": 6, "method": "initialize", "params": {"protocolVersion": "1999-01-01"}},
+            {"jsonrpc": "2.0", "id": 7, "method": "ping"},
+        ])
+        self.assertTrue(out[1]["result"]["isError"])
+        self.assertIn("must be a array", out[2]["result"]["content"][0]["text"])
+        self.assertEqual(out[3]["result"]["content"][0]["text"], "topics/food.md:6: - Likes help desks")
+        self.assertTrue(out[4]["result"]["isError"])
+        self.assertIn("exactly one fact", out[4]["result"]["content"][0]["text"])
+        self.assertTrue(out[5]["result"]["isError"])
+        self.assertEqual(out[6]["result"]["protocolVersion"], "2025-11-25")
+        self.assertEqual(out[7]["result"], {})
+
 
 if __name__ == "__main__":
     unittest.main()

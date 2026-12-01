@@ -425,10 +425,18 @@ def cmd_add(root: Path, a) -> None:
         print(commit(root, [rel], a.message or f"{Path(rel).stem}: add {fact[:60]}"))
 
 
+def _unlined(error: str) -> str:
+    return re.sub(r"^([^:]+):\d+:", r"\1:", error)
+
+
 def cmd_edit(root: Path, a) -> None:
     old = " ".join(a.old.split())
     new = " ".join((a.new or "").split())
     new = new[2:] if new.startswith("- ") else new
+    if not old:
+        sys.exit("hive-memory: the text to match is empty")
+    if a.new is not None and not new:
+        sys.exit("hive-memory: --new is empty; omit it to remove the fact")
     with locked(root):
         m = resolve(root, a.name)
         if m is None:
@@ -443,6 +451,7 @@ def cmd_edit(root: Path, a) -> None:
         if hit and not a.force:
             sys.exit(f"hive-memory: refused, matches deleted item {hit!r} in DELETED.md")
         original = m.path.read_bytes()
+        errors_before = {_unlined(e) for e in check(root, {rel}).errors}
         lines = original.decode("utf-8").split("\n")
         body_start = m.meta.get("_body_line", 1) - 1
         matches = [i for i, l in enumerate(lines) if i >= body_start and l.startswith("- ")
@@ -457,10 +466,10 @@ def cmd_edit(root: Path, a) -> None:
         else:
             del lines[i]
         m.path.write_bytes("\n".join(lines).encode("utf-8"))
-        rep = check(root, {rel})
-        if rep.errors:
+        new_errors = [e for e in check(root, {rel}).errors if _unlined(e) not in errors_before]
+        if new_errors:  # errors already there (e.g. other deleted facts) don't block a fix
             m.path.write_bytes(original)
-            sys.exit("hive-memory: refused:\n  " + "\n  ".join(rep.errors))
+            sys.exit("hive-memory: refused:\n  " + "\n  ".join(new_errors))
         verb = "edit" if new else "remove"
         print(commit(root, [rel], a.message or f"{m.name}: {verb} {before[:60]}"))
 
@@ -664,10 +673,10 @@ MCP_TOOLS = [
               "description. Cheap; start here to see what exists.", {}, [], lambda a: ["index"]),
     ("show", "Read memory files by name or alias, e.g. [\"profile\", \"food\"].",
      {"names": {"type": "array", "items": {"type": "string"}}}, ["names"],
-     lambda a: ["show", *a["names"]]),
+     lambda a: ["show", "--", *a["names"]]),
     ("search", "Find lines in the memory containing all the given terms (case-insensitive).",
      {"terms": {"type": "array", "items": {"type": "string"}}}, ["terms"],
-     lambda a: ["search", *a["terms"]]),
+     lambda a: ["search", "--", *a["terms"]]),
     ("add", "Add one lasting fact about the user to a memory file and commit it. Refuses "
             "near-duplicates and anything the user deleted. To create a new file, also give kind and "
             "description.",
@@ -676,19 +685,19 @@ MCP_TOOLS = [
       "description": _s("new file only: one-line description of what the file holds"),
       "force": {"type": "boolean", "description": "add even if a near-duplicate exists"}},
      ["name", "fact"],
-     lambda a: ["add", a["name"], a["fact"], *(["--kind", a["kind"]] if a.get("kind") else []),
-                *(["--desc", a["description"]] if a.get("description") else []),
-                *(["--force"] if a.get("force") else [])]),
+     lambda a: ["add", *([f"--kind={a['kind']}"] if a.get("kind") else []),
+                *([f"--desc={a['description']}"] if a.get("description") else []),
+                *(["--force"] if a.get("force") else []), "--", a["name"], a["fact"]]),
     ("edit", "Replace or remove one fact that is wrong or stale, and commit. old is text from exactly "
              "one fact in that file; new is the full replacement (omit it to remove the fact).",
      {"name": _s("file name or alias"), "old": _s("text from the fact to change"),
       "new": _s("full replacement fact; omit to remove")}, ["name", "old"],
-     lambda a: ["edit", a["name"], a["old"], *(["--new", a["new"]] if a.get("new") else [])]),
+     lambda a: ["edit", *([f"--new={a['new']}"] if "new" in a else []), "--", a["name"], a["old"]]),
     ("forget", "Record that the user deleted something so it is never added back; lists lines still "
                "matching it, which you then remove with edit.",
      {"pattern": _s("phrase to match, e.g. 'statistical mechanics'"), "note": _s("optional reason")},
      ["pattern"],
-     lambda a: ["forget", a["pattern"], *(["--note", a["note"]] if a.get("note") else [])]),
+     lambda a: ["forget", *([f"--note={a['note']}"] if a.get("note") else []), "--", a["pattern"]]),
     ("check", "Lint the whole memory: frontmatter, broken links, deleted items, likely duplicates.",
      {}, [], lambda a: ["check"]),
 ]
@@ -716,8 +725,28 @@ def run_captured(argv: list[str]) -> tuple[bool, str]:
     return ok, text or "ok"
 
 
+PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+_TYPES = {"string": str, "boolean": bool, "array": list}
+
+
+def _bad_args(args, props: dict, required: list[str]) -> str | None:
+    if not isinstance(args, dict):
+        return "arguments must be an object"
+    for k, v in args.items():
+        spec = props.get(k)
+        if spec is None:
+            return f"unknown argument {k!r}"
+        t = _TYPES[spec["type"]]
+        if not isinstance(v, t) or (t is list and not all(isinstance(x, str) for x in v)):
+            return f"argument {k!r} must be a {spec['type']}" + (" of strings" if t is list else "")
+        if "enum" in spec and v not in spec["enum"]:
+            return f"argument {k!r} must be one of {spec['enum']}"
+    missing = [k for k in required if not args.get(k)]
+    return f"missing argument(s): {', '.join(missing)}" if missing else None
+
+
 def serve_mcp() -> None:
-    tools = {n: (b, req) for n, _, _, req, b in MCP_TOOLS}
+    tools = {n: (b, props, req) for n, _, props, req, b in MCP_TOOLS}
     listing = [{"name": n, "description": d,
                 "inputSchema": {"type": "object", "properties": props, "required": req}}
                for n, d, props, req, _ in MCP_TOOLS]
@@ -734,11 +763,16 @@ def serve_mcp() -> None:
         except ValueError:
             reply(None, error={"code": -32700, "message": "parse error"})
             continue
+        if not isinstance(msg, dict):
+            reply(None, error={"code": -32600, "message": "invalid request"})
+            continue
         method, msg_id = msg.get("method"), msg.get("id")
         if msg_id is None:
             continue  # notification
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
         if method == "initialize":
-            reply(msg_id, {"protocolVersion": msg.get("params", {}).get("protocolVersion", "2025-06-18"),
+            asked = params.get("protocolVersion")
+            reply(msg_id, {"protocolVersion": asked if asked in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
                            "capabilities": {"tools": {}},
                            "serverInfo": {"name": "hive-memory", "version": "1"},
                            "instructions": MCP_INSTRUCTIONS})
@@ -747,15 +781,15 @@ def serve_mcp() -> None:
         elif method == "tools/list":
             reply(msg_id, {"tools": listing})
         elif method == "tools/call":
-            params = msg.get("params", {})
-            name, args = params.get("name"), params.get("arguments") or {}
-            if name not in tools:
+            name = params.get("name")
+            args = params.get("arguments", {})
+            if not isinstance(name, str) or name not in tools:
                 reply(msg_id, error={"code": -32602, "message": f"unknown tool {name!r}"})
                 continue
-            build, required = tools[name]
-            missing = [k for k in required if not args.get(k)]
-            if missing:
-                ok, text = False, f"missing argument(s): {', '.join(missing)}"
+            build, props, required = tools[name]
+            bad = _bad_args(args, props, required)
+            if bad:
+                ok, text = False, bad
             else:
                 try:
                     ok, text = run_captured(build(args))
