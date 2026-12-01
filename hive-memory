@@ -1,0 +1,588 @@
+#!/usr/bin/env python3
+"""hive-memory: one git-backed memory store about the user, shared by every agent.
+
+The store is a folder of Markdown files in the same shape as Claude web's
+memory export:
+
+    profile.md          who the user is
+    preferences.md      how the user wants agents to work and talk
+    topics/<name>.md    interests and recurring subjects
+    areas/<name>.md     projects and ongoing efforts
+    DELETED.md          things the user deleted; never re-add them
+    INDEX.md            generated: one line per file (name, description)
+
+Each memory file starts with YAML frontmatter (name, description, optional
+aliases) followed by one fact per "- " bullet. [[name]] links point at other
+files by name or alias.
+
+Every write goes through a lock and a git commit, so concurrent agents don't
+clobber each other and every change has history. The store path comes from
+$HIVE_MEMORY_DIR, else ~/hive-memory.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime as dt
+import difflib
+import fcntl
+import os
+import re
+import subprocess
+import sys
+import zipfile
+from dataclasses import dataclass, field
+from pathlib import Path
+
+KINDS = {"topic": "topics", "area": "areas"}
+SINGLETONS = ("profile", "preferences")
+DUP_RATIO = 0.85      # bullets this similar are reported as duplicates
+IMPORT_RATIO = 0.75   # imported bullets below this similarity count as new
+LINK_RE = re.compile(r"\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]")
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+
+
+def store_dir() -> Path:
+    return Path(os.environ.get("HIVE_MEMORY_DIR") or Path.home() / "hive-memory").expanduser()
+
+
+# ---------------------------------------------------------------- parsing
+
+def _scalar(v: str) -> str:
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        v = v[1:-1]
+        if v and '"' in v:
+            v = v.replace('\\"', '"')
+    return v
+
+
+def _list(v: str) -> list[str]:
+    v = v.strip()
+    if v.startswith("[") and v.endswith("]"):
+        return [_scalar(x) for x in v[1:-1].split(",") if x.strip()]
+    return [_scalar(v)] if v else []
+
+
+@dataclass
+class Memory:
+    path: Path
+    rel: str
+    meta: dict = field(default_factory=dict)
+    body: str = ""
+    errors: list[str] = field(default_factory=list)
+
+    @property
+    def name(self) -> str:
+        return self.path.stem
+
+    @property
+    def description(self) -> str:
+        return self.meta.get("description", "")
+
+    @property
+    def aliases(self) -> list[str]:
+        return self.meta.get("aliases", [])
+
+    @property
+    def kind(self) -> str:
+        parent = self.path.parent.name
+        return {"topics": "topic", "areas": "area"}.get(parent, self.name)
+
+    def bullets(self) -> list[tuple[int, str]]:
+        """(line number in file, text) of each top-level fact."""
+        offset = self.meta.get("_body_line", 1)
+        out = []
+        for i, line in enumerate(self.body.splitlines()):
+            if line.startswith("- "):
+                out.append((offset + i, line[2:].strip()))
+        return out
+
+
+def parse(path: Path, root: Path | None = None) -> Memory:
+    text = path.read_text(encoding="utf-8")
+    rel = str(path.relative_to(root)) if root else path.name
+    m = Memory(path=path, rel=rel)
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        m.errors.append("missing frontmatter")
+        m.body = text
+        return m
+    try:
+        end = next(i for i in range(1, len(lines)) if lines[i].strip() == "---")
+    except StopIteration:
+        m.errors.append("unterminated frontmatter")
+        return m
+    for raw in lines[1:end]:
+        if not raw.strip() or raw.lstrip().startswith("#"):
+            continue
+        if ":" not in raw:
+            m.errors.append(f"bad frontmatter line: {raw!r}")
+            continue
+        k, v = raw.split(":", 1)
+        k = k.strip()
+        m.meta[k] = _list(v) if k == "aliases" else _scalar(v)
+    m.meta["_body_line"] = end + 2
+    m.body = "\n".join(lines[end + 1:])
+    return m
+
+
+def render(name: str, description: str, aliases: list[str], bullets: list[str]) -> str:
+    out = ["---", f"name: {name}", f"description: {_quote(description)}"]
+    if aliases:
+        out.append("aliases: [" + ", ".join(aliases) + "]")
+    out += ["---", ""]
+    out += [f"- {b}" for b in bullets]
+    return "\n".join(out) + "\n"
+
+
+def _quote(s: str) -> str:
+    return '"' + s.replace('"', '\\"') + '"' if re.search(r'[:#\[\]{}"]', s) else s
+
+
+def memory_paths(root: Path) -> list[Path]:
+    paths = [root / f"{n}.md" for n in SINGLETONS if (root / f"{n}.md").exists()]
+    for sub in KINDS.values():
+        d = root / sub
+        if d.is_dir():
+            paths += sorted(d.glob("*.md"))
+    return paths
+
+
+def load(root: Path) -> list[Memory]:
+    return [parse(p, root) for p in memory_paths(root)]
+
+
+def norm(s: str) -> str:
+    s = s.lower().replace("-", " ").replace("_", " ")
+    s = re.sub(r"\[\[([^\]]+)\]\]", r"\1", s)
+    s = re.sub(r"[^\w\s]", " ", s)
+    return " ".join(s.split())
+
+
+def similarity(a: str, b: str) -> float:
+    a, b = norm(a), norm(b)
+    if not a or not b:
+        return 0.0
+    if (a in b or b in a) and min(len(a), len(b)) >= 8:
+        return 1.0
+    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    if sm.real_quick_ratio() < 0.5 or sm.quick_ratio() < 0.5:
+        return 0.0
+    return sm.ratio()
+
+
+# ---------------------------------------------------------------- tombstones
+
+def tombstones(root: Path) -> list[str]:
+    p = root / "DELETED.md"
+    if not p.exists():
+        return []
+    out = []
+    for line in p.read_text(encoding="utf-8").splitlines():
+        if line.startswith("- "):
+            pat = line[2:].split(" — ")[0].strip().strip("`")
+            if pat:
+                out.append(pat)
+    return out
+
+
+def tombstone_hit(text: str, pats: list[str]) -> str | None:
+    t = norm(text)
+    for p in pats:
+        if norm(p) and norm(p) in t:
+            return p
+    return None
+
+
+# ---------------------------------------------------------------- index
+
+def index_text(mems: list[Memory]) -> str:
+    out = [
+        "# Memory index",
+        "",
+        "Generated by `hive-memory index --write`; do not edit by hand.",
+        "One line per file: [[name]] (aliases) — description. Read a file with `hive-memory show <name>`.",
+    ]
+    groups = [("Core", [m for m in mems if m.kind in SINGLETONS]),
+              ("Topics", [m for m in mems if m.kind == "topic"]),
+              ("Areas", [m for m in mems if m.kind == "area"])]
+    for title, ms in groups:
+        if not ms:
+            continue
+        out += ["", f"## {title}", ""]
+        for m in ms:
+            al = f" ({', '.join(m.aliases)})" if m.aliases else ""
+            out.append(f"- [[{m.name}]]{al} — {m.description}")
+    return "\n".join(out) + "\n"
+
+
+def write_index(root: Path) -> bool:
+    text = index_text(load(root))
+    p = root / "INDEX.md"
+    if p.exists() and p.read_text(encoding="utf-8") == text:
+        return False
+    p.write_text(text, encoding="utf-8")
+    return True
+
+
+# ---------------------------------------------------------------- checks
+
+@dataclass
+class Report:
+    errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+def check(root: Path, only: set[str] | None = None) -> Report:
+    r = Report()
+    mems = load(root)
+    names: dict[str, Memory] = {}
+    for m in mems:
+        for key in [m.name, *m.aliases]:
+            k = norm(key)
+            if k in names and names[k] is not m:
+                r.errors.append(f"{m.rel}: name/alias {key!r} also used by {names[k].rel}")
+            names.setdefault(k, m)
+    pats = tombstones(root)
+    all_bullets: list[tuple[Memory, int, str]] = []
+    for m in mems:
+        all_bullets += [(m, ln, b) for ln, b in m.bullets()]
+        if only is not None and m.rel not in only:
+            continue
+        r.errors += [f"{m.rel}: {e}" for e in m.errors]
+        if not NAME_RE.match(m.name):
+            r.errors.append(f"{m.rel}: file name must be lowercase-kebab-case")
+        if m.meta.get("name") != m.name:
+            r.errors.append(f"{m.rel}: frontmatter name {m.meta.get('name')!r} != file name {m.name!r}")
+        if not m.description:
+            r.errors.append(f"{m.rel}: missing description")
+        for link in LINK_RE.findall(m.body):
+            if norm(link) not in names:
+                r.errors.append(f"{m.rel}: broken link [[{link}]]")
+        for ln, b in m.bullets():
+            hit = tombstone_hit(b, pats)
+            if hit:
+                r.errors.append(f"{m.rel}:{ln}: matches deleted item {hit!r} (DELETED.md)")
+        hit = tombstone_hit(m.name, pats)
+        if hit:
+            r.errors.append(f"{m.rel}: file name matches deleted item {hit!r} (DELETED.md)")
+    for i, (ma, la, a) in enumerate(all_bullets):
+        for mb, lb, b in all_bullets[i + 1:]:
+            if only is not None and ma.rel not in only and mb.rel not in only:
+                continue
+            if similarity(a, b) >= DUP_RATIO:
+                r.warnings.append(f"possible duplicate: {ma.rel}:{la} ~ {mb.rel}:{lb}\n    {a}\n    {b}")
+    idx = root / "INDEX.md"
+    if only is None and (not idx.exists() or idx.read_text(encoding="utf-8") != index_text(mems)):
+        r.errors.append("INDEX.md is stale: run `hive-memory index --write`")
+    return r
+
+
+# ---------------------------------------------------------------- git
+
+def git(root: Path, *args: str, check_: bool = True) -> subprocess.CompletedProcess:
+    return subprocess.run(["git", "-C", str(root), *args], text=True,
+                          capture_output=True, check=check_)
+
+
+@contextlib.contextmanager
+def locked(root: Path):
+    lock = root / ".git" / "hive-memory.lock"
+    with open(lock, "w") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def provenance() -> str:
+    lines = []
+    for key, label in (("T3CODE_THREAD_ID", "Thread"), ("CODEX_THREAD_ID", "Codex-Thread"),
+                       ("CLAUDE_CODE_SESSION_ID", "Claude-Session"), ("AI_AGENT", "Agent")):
+        if os.environ.get(key):
+            lines.append(f"{label}: {os.environ[key]}")
+    return "\n".join(lines)
+
+
+def commit(root: Path, files: list[str], message: str) -> str:
+    """Commit only the named paths (plus INDEX.md), leaving other agents' edits alone."""
+    write_index(root)
+    paths = sorted(set(files) | {"INDEX.md"})
+    git(root, "add", "--", *paths)
+    if not git(root, "diff", "--cached", "--quiet", "--", *paths, check_=False).returncode:
+        return "nothing to commit"
+    msg = message + ("\n\n" + provenance() if provenance() else "")
+    git(root, "commit", "-q", "-m", msg, "--", *paths)
+    return git(root, "log", "-1", "--format=%h %s").stdout.strip()
+
+
+# ---------------------------------------------------------------- commands
+
+def need_store(root: Path) -> None:
+    if not (root / ".git").is_dir():
+        sys.exit(f"hive-memory: no store at {root} (run `hive-memory init` or set HIVE_MEMORY_DIR)")
+
+
+def resolve(root: Path, key: str) -> Memory | None:
+    k = norm(key)
+    for m in load(root):
+        if norm(m.name) == k or k in (norm(a) for a in m.aliases):
+            return m
+    return None
+
+
+def cmd_init(root: Path, a) -> None:
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(root, 0o700)
+    for sub in KINDS.values():
+        (root / sub).mkdir(mode=0o700, exist_ok=True)
+    if not (root / ".git").is_dir():
+        git(root, "init", "-q", "-b", "main")
+    deleted = root / "DELETED.md"
+    if not deleted.exists():
+        deleted.write_text("# Deleted\n\nThings the user deleted. `hive-memory check`, `add` and `import`"
+                           " reject anything matching a line below.\n\n", encoding="utf-8")
+    write_index(root)
+    print(commit(root, ["DELETED.md"], "init store"))
+    print(root)
+
+
+def cmd_index(root: Path, a) -> None:
+    if a.write:
+        with locked(root):
+            changed = write_index(root)
+        print("INDEX.md updated" if changed else "INDEX.md up to date")
+        return
+    print(index_text(load(root)), end="")
+
+
+def cmd_show(root: Path, a) -> None:
+    mems = load(root)
+    for key in a.names:
+        m = resolve(root, key)
+        if not m:
+            sys.exit(f"hive-memory: no memory named {key!r} (see `hive-memory index`)")
+        print(f"==> {m.rel}")
+        print(m.path.read_text(encoding="utf-8"), end="")
+        back = [o.name for o in mems if o is not m and any(
+            norm(l) in {norm(m.name), *map(norm, m.aliases)} for l in LINK_RE.findall(o.body))]
+        if back:
+            print(f"(linked from: {', '.join(back)})")
+
+
+def cmd_search(root: Path, a) -> None:
+    terms = [norm(t) for t in a.terms]
+    found = 0
+    for p in [*memory_paths(root)]:
+        rel = p.relative_to(root)
+        for i, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+            n = norm(line)
+            if all(t in n for t in terms):
+                print(f"{rel}:{i}: {line.strip()}")
+                found += 1
+    if not found:
+        sys.exit(1)
+
+
+def cmd_add(root: Path, a) -> None:
+    fact = " ".join(a.fact.split())
+    if fact.startswith("- "):
+        fact = fact[2:]
+    with locked(root):
+        hit = tombstone_hit(fact, tombstones(root)) or tombstone_hit(a.name, tombstones(root))
+        if hit and not a.force:
+            sys.exit(f"hive-memory: refused, matches deleted item {hit!r} in DELETED.md")
+        m = resolve(root, a.name)
+        if m is None:
+            if a.name in SINGLETONS:
+                path = root / f"{a.name}.md"
+            else:
+                if not (a.kind and a.desc):
+                    sys.exit(f"hive-memory: no memory named {a.name!r}; to create it pass "
+                             "--kind topic|area and --desc '<one-line description>'")
+                if not NAME_RE.match(a.name):
+                    sys.exit("hive-memory: name must be lowercase-kebab-case")
+                path = root / KINDS[a.kind] / f"{a.name}.md"
+            path.write_text(render(a.name, a.desc or a.name, [], [fact]), encoding="utf-8")
+        else:
+            if not a.force:
+                for o in load(root):
+                    for ln, b in o.bullets():
+                        if similarity(fact, b) >= DUP_RATIO:
+                            sys.exit(f"hive-memory: refused, near-duplicate of {o.rel}:{ln}:\n  {b}\n"
+                                     "Edit that line instead (then `hive-memory commit`), or pass --force.")
+            path = m.path
+            text = path.read_text(encoding="utf-8").rstrip("\n") + "\n"
+            path.write_text(text + f"- {fact}\n", encoding="utf-8")
+        rel = str(path.relative_to(root))
+        rep = check(root, {rel})
+        if rep.errors:
+            git(root, "checkout", "--", rel, check_=False) if m else path.unlink()
+            sys.exit("hive-memory: refused:\n  " + "\n  ".join(rep.errors))
+        print(commit(root, [rel], a.message or f"{Path(rel).stem}: add {fact[:60]}"))
+
+
+def cmd_commit(root: Path, a) -> None:
+    with locked(root):
+        files = a.files
+        if a.all:
+            out = git(root, "status", "--porcelain", "--untracked-files=all").stdout
+            files = [l[3:] for l in out.splitlines() if l[3:].endswith(".md") and l[3:] != "INDEX.md"]
+        if not files:
+            sys.exit("hive-memory: name the files you changed (or pass --all)")
+        rels = set()
+        for f in files:
+            p = Path(f)
+            p = p if p.is_absolute() else (Path.cwd() / p if (Path.cwd() / p).exists() else root / p)
+            rels.add(str(p.resolve().relative_to(root.resolve())))
+        write_index(root)
+        rep = check(root, {r for r in rels if (root / r).exists()})
+        for w in rep.warnings:
+            print("warning: " + w, file=sys.stderr)
+        if rep.errors:
+            sys.exit("hive-memory: not committed, fix these first:\n  " + "\n  ".join(rep.errors))
+        print(commit(root, sorted(rels), a.message))
+
+
+def cmd_check(root: Path, a) -> None:
+    rep = check(root)
+    for e in rep.errors:
+        print("error: " + e)
+    for w in rep.warnings:
+        print("warning: " + w)
+    if not rep.errors and not rep.warnings:
+        print("ok")
+    sys.exit(1 if rep.errors else 0)
+
+
+def cmd_forget(root: Path, a) -> None:
+    pat = " ".join(a.pattern.split())
+    with locked(root):
+        p = root / "DELETED.md"
+        today = dt.date.today().isoformat()
+        note = f" — {a.note}" if a.note else ""
+        with open(p, "a", encoding="utf-8") as fh:
+            fh.write(f"- {pat} — {today}{note}\n")
+        print(commit(root, ["DELETED.md"], f"forget: {pat[:60]}"))
+    rep = check(root)
+    hits = [e for e in rep.errors if "deleted item" in e]
+    if hits:
+        print("Still in the store; remove these, then `hive-memory commit`:")
+        print("\n".join("  " + h for h in hits))
+
+
+def read_export(src: Path) -> list[Memory]:
+    """Memory files from a Claude web export folder or .zip (read in place, never extracted)."""
+    mems = []
+    if src.is_file() and zipfile.is_zipfile(src):
+        import tempfile
+        with zipfile.ZipFile(src) as z, tempfile.TemporaryDirectory() as td:
+            for info in z.infolist():
+                n = info.filename
+                if not n.endswith(".md") or info.is_dir() or ".." in Path(n).parts:
+                    continue
+                stem = Path(n).stem
+                parent = Path(n).parent.name
+                sub = parent if parent in KINDS.values() else ""
+                dest = Path(td, sub, stem + ".md")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(z.read(info))
+                mems.append(parse(dest, Path(td)))
+        return mems
+    root = src
+    return [parse(p, root) for p in memory_paths(root)]
+
+
+def cmd_import(root: Path, a) -> None:
+    src = Path(a.export).expanduser()
+    incoming = read_export(src)
+    if not incoming:
+        sys.exit(f"hive-memory: no memory files found in {src}")
+    store = load(root)
+    pats = tombstones(root)
+    all_bullets = [(m, b) for m in store for _, b in m.bullets()]
+    new_files, new_facts, skipped = [], [], []
+    for inc in incoming:
+        hit = tombstone_hit(inc.name, pats) or tombstone_hit(inc.description, pats)
+        if hit:
+            skipped.append(f"{inc.rel} (deleted: {hit})")
+            continue
+        target = resolve(root, inc.name) or next(
+            (resolve(root, al) for al in inc.aliases if resolve(root, al)), None)
+        facts = []
+        for _, b in inc.bullets():
+            hit = tombstone_hit(b, pats)
+            if hit:
+                skipped.append(f"{inc.rel}: {b} (deleted: {hit})")
+                continue
+            best = max(all_bullets, key=lambda mb: similarity(b, mb[1]), default=None)
+            score = similarity(b, best[1]) if best else 0.0
+            if score < IMPORT_RATIO:
+                facts.append((b, best, score))
+        if target is None:
+            new_files.append((inc, facts))
+        elif facts:
+            new_facts.append((inc, target, facts))
+    print(f"# Import report: {src}\n")
+    print("Facts below have no close match in the store. Merge the ones that are new or newer into the"
+          " store (edit files, then `hive-memory commit`); a fact that rewords an existing one replaces it.\n")
+    for inc, facts in new_files:
+        print(f"## NEW FILE {inc.rel} — {inc.description}")
+        for b, *_ in facts:
+            print(f"- {b}")
+        print()
+    for inc, target, facts in new_facts:
+        print(f"## {inc.rel} -> {target.rel}")
+        for b, best, score in facts:
+            print(f"- {b}")
+            if best and score > 0.4:
+                print(f"    closest ({score:.2f}) in {best[0].rel}: {best[1]}")
+        print()
+    if skipped:
+        print("## Skipped (matches DELETED.md; a skipped line may also hold other facts worth keeping)")
+        print("\n".join(f"- {s}" for s in skipped))
+    if not new_files and not new_facts:
+        print("Nothing new.")
+
+
+def main(argv: list[str] | None = None) -> None:
+    os.umask(0o077)
+    ap = argparse.ArgumentParser(prog="hive-memory", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    sp.add_parser("init", help="create the store (mode 700, git repo)")
+    p = sp.add_parser("index", help="print the index (name + description of every file)")
+    p.add_argument("--write", action="store_true", help="regenerate INDEX.md")
+    p = sp.add_parser("show", help="print memory files by name or alias")
+    p.add_argument("names", nargs="+")
+    p = sp.add_parser("search", help="lines containing all terms (case-insensitive)")
+    p.add_argument("terms", nargs="+")
+    p = sp.add_parser("add", help="append one fact to a file and commit it")
+    p.add_argument("name", help="file name or alias, e.g. food, profile")
+    p.add_argument("fact")
+    p.add_argument("--kind", choices=list(KINDS), help="to create a new file: topic or area")
+    p.add_argument("--desc", help="to create a new file: one-line description")
+    p.add_argument("-m", "--message")
+    p.add_argument("--force", action="store_true", help="add even if a near-duplicate exists")
+    p = sp.add_parser("commit", help="check and commit files you edited by hand")
+    p.add_argument("-m", "--message", required=True)
+    p.add_argument("files", nargs="*")
+    p.add_argument("--all", action="store_true", help="commit every changed memory file")
+    sp.add_parser("check", help="lint: frontmatter, links, deleted items, duplicates, index")
+    p = sp.add_parser("forget", help="record something the user deleted so it is never re-added")
+    p.add_argument("pattern", help="phrase to match, e.g. 'statistical mechanics'")
+    p.add_argument("--note")
+    p = sp.add_parser("import", help="report facts in a Claude web memory export that the store lacks")
+    p.add_argument("export", help="export folder or .zip")
+    a = ap.parse_args(argv)
+    root = store_dir()
+    if a.cmd != "init":
+        need_store(root)
+    globals()["cmd_" + a.cmd](root, a)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,157 @@
+"""Tests for hive-memory. Run: python3 -m unittest test_hive_memory.py
+
+Every test uses a throwaway store with made-up facts.
+"""
+
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+TOOL = Path(__file__).with_name("hive-memory")
+
+
+class StoreTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "store"
+        self.env = {**os.environ, "HIVE_MEMORY_DIR": str(self.root),
+                    "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+                    "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+        self.run_ok("init")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cmd(self, *args):
+        return subprocess.run([sys.executable, str(TOOL), *args], env=self.env,
+                              capture_output=True, text=True)
+
+    def run_ok(self, *args):
+        r = self.run_cmd(*args)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r.stdout
+
+    def git_log(self):
+        return subprocess.run(["git", "-C", str(self.root), "log", "--format=%s"],
+                              capture_output=True, text=True).stdout.splitlines()
+
+    def test_init_is_private(self):
+        self.assertEqual(self.root.stat().st_mode & 0o777, 0o700)
+        self.assertTrue((self.root / "INDEX.md").exists())
+
+    def test_add_creates_file_indexes_and_commits(self):
+        self.run_ok("add", "gardening", "Grows tomatoes on a balcony", "--kind", "topic",
+                    "--desc", "Gardening hobby")
+        p = self.root / "topics" / "gardening.md"
+        self.assertIn("- Grows tomatoes on a balcony", p.read_text())
+        self.assertEqual(p.stat().st_mode & 0o077, 0)
+        self.assertIn("[[gardening]] — Gardening hobby", (self.root / "INDEX.md").read_text())
+        self.assertTrue(self.git_log()[0].startswith("gardening: add"))
+        self.assertIn("ok", self.run_ok("check"))
+
+    def test_add_to_missing_file_needs_kind_and_desc(self):
+        r = self.run_cmd("add", "nowhere", "fact")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("--kind", r.stderr)
+
+    def test_near_duplicate_refused(self):
+        self.run_ok("add", "food", "Likes spicy ramen with extra egg", "--kind", "topic", "--desc", "Food")
+        r = self.run_cmd("add", "food", "likes spicy ramen with extra eggs")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("near-duplicate", r.stderr)
+        self.run_ok("add", "food", "likes spicy ramen with extra eggs", "--force")
+
+    def test_forget_blocks_add_and_flags_existing(self):
+        self.run_ok("add", "hobbies", "Collects vintage stamps", "--kind", "topic", "--desc", "Hobbies")
+        out = self.run_ok("forget", "vintage stamps")
+        self.assertIn("Still in the store", out)
+        r = self.run_cmd("add", "hobbies", "Bought more vintage stamps")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("deleted item", r.stderr)
+        r = self.run_cmd("check")
+        self.assertEqual(r.returncode, 1)
+
+    def test_broken_link_rejected_on_commit(self):
+        self.run_ok("add", "music", "Plays piano", "--kind", "topic", "--desc", "Music")
+        p = self.root / "topics" / "music.md"
+        p.write_text(p.read_text() + "- See [[nonexistent]]\n")
+        r = self.run_cmd("commit", "-m", "edit", str(p))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("broken link", r.stderr)
+        p.write_text(p.read_text().replace("[[nonexistent]]", "[[profile]]"))
+        self.run_ok("add", "profile", "Lives somewhere sunny")
+        self.run_ok("commit", "-m", "edit", "topics/music.md")
+        self.assertEqual(self.git_log()[0], "edit")
+
+    def test_commit_only_named_files(self):
+        self.run_ok("add", "a-topic", "Fact A", "--kind", "topic", "--desc", "A")
+        self.run_ok("add", "b-topic", "Fact B", "--kind", "topic", "--desc", "B")
+        for n in ("a-topic", "b-topic"):
+            p = self.root / "topics" / f"{n}.md"
+            p.write_text(p.read_text() + f"- more about {n}\n")
+        self.run_ok("commit", "-m", "only a", "topics/a-topic.md")
+        status = subprocess.run(["git", "-C", str(self.root), "status", "--porcelain"],
+                                capture_output=True, text=True).stdout
+        self.assertIn("topics/b-topic.md", status)
+        self.assertNotIn("a-topic", status)
+
+    def test_concurrent_adds_all_land(self):
+        self.run_ok("add", "log", "entry 0 zebra", "--kind", "area", "--desc", "Log")
+        words = ["apple", "banana", "cherry", "damson", "elder", "fig", "grape", "huckleberry",
+                 "imbe", "jackfruit", "kiwi", "lime"]
+        with ThreadPoolExecutor(len(words)) as ex:
+            results = list(ex.map(lambda w: self.run_cmd("add", "log", f"Planted a {w} tree in {w}ville", "--force"),
+                                  words))
+        for r in results:
+            self.assertEqual(r.returncode, 0, r.stderr)
+        text = (self.root / "areas" / "log.md").read_text()
+        for w in words:
+            self.assertIn(f"Planted a {w} tree", text)
+        self.assertNotIn("error:", self.run_ok("check"))
+        self.assertEqual(len(self.git_log()), len(words) + 2)
+
+    def test_search_show_aliases(self):
+        (self.root / "topics" / "pets.md").write_text(
+            "---\nname: pets\ndescription: Pets\naliases: [cats, animals]\n---\n\n- Has a cat named Miso\n")
+        self.run_ok("commit", "-m", "pets", "topics/pets.md")
+        self.assertIn("topics/pets.md:7", self.run_ok("search", "cat", "miso"))
+        self.assertIn("Miso", self.run_ok("show", "cats"))
+        self.assertEqual(self.run_cmd("search", "nothing-here").returncode, 1)
+
+    def _export(self, base: Path):
+        (base / "topics").mkdir(parents=True)
+        (base / "profile.md").write_text('---\nname: "profile"\ndescription: "Who"\n---\n\n- Lives on the moon\n')
+        (base / "topics" / "pets.md").write_text(
+            "---\nname: pets\ndescription: Pets\n---\n\n- Has a cat named Miso\n- Wants a dog\n")
+        (base / "topics" / "secret.md").write_text("---\nname: secret\ndescription: S\n---\n\n- forgotten thing\n")
+        return base
+
+    def test_import_reports_only_new_and_respects_deleted(self):
+        self.run_ok("add", "pets", "Has a cat named Miso", "--kind", "topic", "--desc", "Pets")
+        self.run_ok("forget", "secret")
+        exp = self._export(Path(self.tmp.name) / "export")
+        out = self.run_ok("import", str(exp))
+        self.assertIn("- Wants a dog", out)
+        self.assertNotIn("- Has a cat named Miso", out)
+        self.assertIn("- Lives on the moon", out)
+        self.assertIn("secret.md (deleted: secret)", out)
+
+    def test_import_zip(self):
+        exp = self._export(Path(self.tmp.name) / "export")
+        z = Path(self.tmp.name) / "export.zip"
+        with zipfile.ZipFile(z, "w") as zf:
+            for p in exp.rglob("*.md"):
+                zf.write(p, "memory/" + str(p.relative_to(exp)))
+            zf.writestr("../evil.md", "---\nname: evil\ndescription: x\n---\n- nope\n")
+        out = self.run_ok("import", str(z))
+        self.assertIn("NEW FILE topics/pets.md", out)
+        self.assertNotIn("nope", out)
+
+
+if __name__ == "__main__":
+    unittest.main()
