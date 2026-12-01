@@ -387,6 +387,8 @@ def cmd_add(root: Path, a) -> None:
         m = resolve(root, a.name)
         dest = m.path if m else (root / f"{a.name}.md" if a.name in SINGLETONS
                                  else root / KINDS.get(a.kind or "", "topics") / f"{a.name}.md")
+        if dest.is_symlink() or dest.parent.is_symlink():
+            sys.exit(f"hive-memory: refused, {dest} or its folder is a symlink")
         rel = str(dest.relative_to(root))
         if git(root, "status", "--porcelain", "--", ":(literal)" + rel).stdout.strip():
             sys.exit(f"hive-memory: refused, {rel} has uncommitted edits (another agent may be "

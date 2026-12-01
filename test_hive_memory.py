@@ -234,6 +234,8 @@ class StoreTest(unittest.TestCase):
         outside.write_text("---\nname: link\ndescription: L\n---\n\n- y\n")
         (self.root / "topics" / "link.md").symlink_to(outside)
         self.assertIn("symlink", self.run_cmd("commit", "-m", "x", "topics/link.md").stderr)
+        self.assertIn("symlink", self.run_cmd("add", "link", "z").stderr)
+        self.assertNotIn("- z", outside.read_text())
 
 
 if __name__ == "__main__":
