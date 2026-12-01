@@ -3,6 +3,7 @@
 Every test uses a throwaway store with made-up facts.
 """
 
+import json
 import os
 import subprocess
 import sys
@@ -236,6 +237,111 @@ class StoreTest(unittest.TestCase):
         self.assertIn("symlink", self.run_cmd("commit", "-m", "x", "topics/link.md").stderr)
         self.assertIn("symlink", self.run_cmd("add", "link", "z").stderr)
         self.assertNotIn("- z", outside.read_text())
+
+    def test_edit_replaces_and_removes_one_fact(self):
+        self.run_ok("add", "food", "Likes black coffee", "--kind", "topic", "--desc", "Food")
+        self.run_ok("add", "food", "Orders pizza on Fridays")
+        p = self.root / "topics" / "food.md"
+        self.run_ok("edit", "food", "black coffee", "--new", "No longer drinks coffee")
+        self.assertIn("- No longer drinks coffee", p.read_text())
+        self.assertNotIn("black coffee", p.read_text())
+        self.assertTrue(self.git_log()[0].startswith("food: edit"))
+        self.run_ok("edit", "food", "pizza")
+        self.assertNotIn("pizza", p.read_text())
+        r = self.run_cmd("edit", "food", "nothing like this")
+        self.assertIn("exactly one fact", r.stderr)
+        before = p.read_text()
+        r = self.run_cmd("edit", "food", "coffee", "--new", "See [[missing]]")
+        self.assertIn("broken link", r.stderr)
+        self.assertEqual(p.read_text(), before)
+        self.run_ok("forget", "tea")
+        self.assertIn("deleted item", self.run_cmd("edit", "food", "coffee", "--new", "Drinks tea").stderr)
+
+    def test_mcp_server(self):
+        msgs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "add", "arguments": {
+                "name": "pets", "fact": "Has a cat named Miso", "kind": "topic", "description": "Pets"}}},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "search", "arguments": {"terms": ["miso"]}}},
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "edit", "arguments": {
+                "name": "pets", "old": "Miso", "new": "Has two cats, Miso and Natto"}}},
+            {"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "show", "arguments": {"names": ["pets"]}}},
+            {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "show", "arguments": {"names": ["nope"]}}},
+            {"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "search", "arguments": {"terms": ["zzz"]}}},
+            {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "add", "arguments": {"name": "pets"}}},
+            {"jsonrpc": "2.0", "id": 10, "method": "bogus"},
+        ]
+        r = subprocess.run([sys.executable, str(TOOL), "mcp"], env=self.env, text=True, capture_output=True,
+                           input="".join(json.dumps(m) + "\n" for m in msgs), timeout=60)
+        out = {m["id"]: m for m in map(json.loads, r.stdout.splitlines())}
+        self.assertEqual(sorted(out), list(range(1, 11)))
+        self.assertEqual(out[1]["result"]["serverInfo"]["name"], "hive-memory")
+        names = {t["name"] for t in out[2]["result"]["tools"]}
+        self.assertEqual(names, {"index", "show", "search", "add", "edit", "forget", "check"})
+        self.assertFalse(out[3]["result"]["isError"], out[3])
+        self.assertIn("Miso", out[4]["result"]["content"][0]["text"])
+        self.assertFalse(out[5]["result"]["isError"], out[5])
+        self.assertIn("Miso and Natto", out[6]["result"]["content"][0]["text"])
+        self.assertTrue(out[7]["result"]["isError"])
+        self.assertEqual(out[8]["result"]["content"][0]["text"], "no matches")
+        self.assertTrue(out[9]["result"]["isError"])
+        self.assertEqual(out[10]["error"]["code"], -32601)
+
+    def test_edit_can_remove_one_of_several_deleted_facts(self):
+        self.run_ok("add", "food", "Ate moon cheese", "--kind", "topic", "--desc", "Food")
+        self.run_ok("add", "food", "Dreams of moon pie")
+        self.run_ok("forget", "moon")
+        self.run_ok("edit", "food", "moon cheese")
+        self.run_ok("edit", "food", "moon pie")
+        self.assertNotIn("moon", (self.root / "topics" / "food.md").read_text())
+
+    def test_edit_cannot_add_a_second_copy_of_an_existing_error(self):
+        self.run_ok("add", "food", "Fact one", "--kind", "topic", "--desc", "Food")
+        self.run_ok("add", "food", "Fact two")
+        p = self.root / "topics" / "food.md"
+        p.write_text(p.read_text().replace("Fact one", "See [[gone]]"))
+        subprocess.run(["git", "-C", str(self.root), "commit", "-qam", "seed broken"], env=self.env)
+        r = self.run_cmd("edit", "food", "Fact two", "--new", "Also [[gone]]")
+        self.assertIn("broken link", r.stderr)
+        self.assertIn("Fact two", p.read_text())
+
+    def test_edit_rejects_blank_selector_and_blank_replacement(self):
+        self.run_ok("add", "food", "Only fact", "--kind", "topic", "--desc", "Food")
+        self.assertIn("empty", self.run_cmd("edit", "food", "   ").stderr)
+        self.assertIn("empty", self.run_cmd("edit", "food", "Only", "--new", "  ").stderr)
+        self.assertIn("Only fact", (self.root / "topics" / "food.md").read_text())
+
+    def _mcp(self, msgs):
+        r = subprocess.run([sys.executable, str(TOOL), "mcp"], env=self.env, text=True, capture_output=True,
+                           input="".join(json.dumps(m) + "\n" for m in msgs), timeout=60)
+        return {m["id"]: m for m in map(json.loads, r.stdout.splitlines())}
+
+    def test_mcp_rejects_bad_arguments_and_survives(self):
+        self.run_ok("add", "food", "Likes help desks", "--kind", "topic", "--desc", "Food")
+        call = lambda i, name, args: {"jsonrpc": "2.0", "id": i, "method": "tools/call",
+                                      "params": {"name": name, "arguments": args}}
+        out = self._mcp([
+            call(1, "search", ["x"]),
+            call(2, "search", {"terms": "cat"}),
+            call(3, "search", {"terms": ["--help"]}),
+            call(4, "edit", {"name": "food", "old": "--help"}),
+            call(5, "add", {"name": "food", "fact": "x", "kind": "bogus"}),
+            {"jsonrpc": "2.0", "id": 6, "method": "initialize", "params": {"protocolVersion": "1999-01-01"}},
+            {"jsonrpc": "2.0", "id": 7, "method": "ping"},
+            {"jsonrpc": "2.0", "id": 8, "method": "tools/list", "params": False},
+        ])
+        self.assertEqual(out[8]["error"]["code"], -32602)
+        self.assertTrue(out[1]["result"]["isError"])
+        self.assertIn("must be a array", out[2]["result"]["content"][0]["text"])
+        self.assertEqual(out[3]["result"]["content"][0]["text"], "topics/food.md:6: - Likes help desks")
+        self.assertTrue(out[4]["result"]["isError"])
+        self.assertIn("exactly one fact", out[4]["result"]["content"][0]["text"])
+        self.assertTrue(out[5]["result"]["isError"])
+        self.assertEqual(out[6]["result"]["protocolVersion"], "2025-11-25")
+        self.assertEqual(out[7]["result"], {})
 
 
 if __name__ == "__main__":
