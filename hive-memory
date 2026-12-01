@@ -125,7 +125,9 @@ def parse(path: Path, root: Path | None = None) -> Memory:
         if k in m.meta:
             m.errors.append(f"duplicate frontmatter key {k!r}")
         bad_quote = v[:1] in "\"'" and (len(v) < 2 or v[-1] != v[0])
-        bad_list = v[:1] == "[" and v[-1:] != "]"
+        bad_list = v[:1] == "[" and (v[-1:] != "]" or any(
+            x.strip()[:1] in "\"'" and (len(x.strip()) < 2 or x.strip()[-1] != x.strip()[0])
+            for x in v[1:-1].split(",") if x.strip()))
         if bad_quote or bad_list:
             m.errors.append(f"malformed frontmatter value: {raw!r}")
         m.meta[k] = _list(v) if k == "aliases" else _scalar(v)
@@ -144,7 +146,7 @@ def render(name: str, description: str, aliases: list[str], bullets: list[str]) 
 
 
 def _quote(s: str) -> str:
-    return '"' + s.replace('"', '\\"') + '"' if re.search(r'[:#\[\]{}"]', s) else s
+    return '"' + s.replace('"', '\\"') + '"' if re.search(r'[:#\[\]{}"]', s) or s[:1] == "'" else s
 
 
 def memory_paths(root: Path) -> list[Path]:
@@ -171,7 +173,7 @@ def similarity(a: str, b: str) -> float:
     a, b = norm(a), norm(b)
     if not a or not b:
         return 0.0
-    if a in b and len(a) >= 8:
+    if f" {a} " in f" {b} " and len(a) >= 8:
         return 1.0  # a adds nothing to b; the reverse (a extends b) is not a match
     sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
     if sm.real_quick_ratio() < 0.5 or sm.quick_ratio() < 0.5:
@@ -383,11 +385,12 @@ def cmd_add(root: Path, a) -> None:
         if hit and not a.force:
             sys.exit(f"hive-memory: refused, matches deleted item {hit!r} in DELETED.md")
         m = resolve(root, a.name)
-        if m is not None:
-            rel = str(m.path.relative_to(root))
-            if git(root, "status", "--porcelain", "--", ":(literal)" + rel).stdout.strip():
-                sys.exit(f"hive-memory: refused, {rel} has uncommitted edits (another agent may be "
-                         "editing it); retry shortly or edit it and `hive-memory commit` it")
+        dest = m.path if m else (root / f"{a.name}.md" if a.name in SINGLETONS
+                                 else root / KINDS.get(a.kind or "", "topics") / f"{a.name}.md")
+        rel = str(dest.relative_to(root))
+        if git(root, "status", "--porcelain", "--", ":(literal)" + rel).stdout.strip():
+            sys.exit(f"hive-memory: refused, {rel} has uncommitted edits (another agent may be "
+                     "editing it); retry shortly or edit it and `hive-memory commit` it")
         if m is None:
             if a.name in SINGLETONS:
                 path = root / f"{a.name}.md"
@@ -407,12 +410,12 @@ def cmd_add(root: Path, a) -> None:
                             sys.exit(f"hive-memory: refused, near-duplicate of {o.rel}:{ln}:\n  {b}\n"
                                      "Edit that line instead (then `hive-memory commit`), or pass --force.")
             path = m.path
-            original = path.read_text(encoding="utf-8")
-            path.write_text(original.rstrip("\n") + f"\n- {fact}\n", encoding="utf-8")
+            original = path.read_bytes()
+            path.write_bytes(original.rstrip(b"\n") + f"\n- {fact}\n".encode())
         rel = str(path.relative_to(root))
         rep = check(root, {rel})
         if rep.errors:
-            path.write_text(original, encoding="utf-8") if m else path.unlink()
+            path.write_bytes(original) if m else path.unlink()
             sys.exit("hive-memory: refused:\n  " + "\n  ".join(rep.errors))
         print(commit(root, [rel], a.message or f"{Path(rel).stem}: add {fact[:60]}"))
 
@@ -425,6 +428,8 @@ def cmd_commit(root: Path, a) -> None:
         for f in a.files:
             p = Path(f)
             p = p if p.is_absolute() else (Path.cwd() / p if (Path.cwd() / p).exists() else root / p)
+            if p.is_symlink():
+                sys.exit(f"hive-memory: {f} is a symlink; memory files must be regular files")
             try:
                 rel = str(p.parent.resolve().relative_to(root.resolve()) / p.name)
             except ValueError:
@@ -508,7 +513,7 @@ def cmd_import(root: Path, a) -> None:
         sys.exit(f"hive-memory: no memory files found in {src}")
     store = load(root)
     pats = tombstones(root)
-    all_bullets = [(m, b) for m in store for _, b in m.bullets()]
+    all_bullets = [(m, b) for m in store for _, b in m.bullets() if not tombstone_hit(b, pats)]
     new_files, new_facts, skipped = [], [], []
     for inc in incoming:
         hit = tombstone_hit(inc.name, pats) or tombstone_hit(inc.description, pats)
@@ -537,8 +542,10 @@ def cmd_import(root: Path, a) -> None:
           " old line.\n")
     for inc, facts in new_files:
         print(f"## NEW FILE {inc.rel} — {inc.description}")
-        for b, *_ in facts:
+        for b, best, score in facts:
             print(f"- {b}")
+            if best and score > 0.4:
+                print(f"    closest ({score:.2f}) in {best[0].rel}: {best[1]}")
         print()
     for inc, target, facts in new_facts:
         print(f"## {inc.rel} -> {target.rel}")

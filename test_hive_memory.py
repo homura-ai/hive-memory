@@ -216,6 +216,25 @@ class StoreTest(unittest.TestCase):
         out = self.run_ok("import", str(exp))
         self.assertNotIn("Lives on the moon", out)
 
+    def test_round2_edge_cases(self):
+        # whole-token containment: "tea" is not inside "teaching"
+        self.run_ok("add", "hobbies", "Likes teaching kids", "--kind", "topic", "--desc", "Hobbies")
+        exp = Path(self.tmp.name) / "export2"
+        (exp / "topics").mkdir(parents=True)
+        (exp / "topics" / "hobbies.md").write_text("---\nname: hobbies\ndescription: H\n---\n\n- Likes tea and cake\n")
+        self.assertIn("- Likes tea and cake", self.run_ok("import", str(exp)))
+        # a description starting with an apostrophe round-trips
+        self.run_ok("add", "nineties", "Likes grunge", "--kind", "topic", "--desc", "'90s music")
+        # unclosed quote inside an alias list is rejected
+        (self.root / "topics" / "al.md").write_text('---\nname: al\ndescription: A\naliases: ["piano, keys]\n---\n\n- x\n')
+        self.assertIn("malformed", self.run_cmd("commit", "-m", "x", "topics/al.md").stderr)
+        (self.root / "topics" / "al.md").unlink()
+        # symlinked memory file is rejected
+        outside = Path(self.tmp.name) / "outside.md"
+        outside.write_text("---\nname: link\ndescription: L\n---\n\n- y\n")
+        (self.root / "topics" / "link.md").symlink_to(outside)
+        self.assertIn("symlink", self.run_cmd("commit", "-m", "x", "topics/link.md").stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
